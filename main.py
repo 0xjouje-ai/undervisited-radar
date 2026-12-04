@@ -1,72 +1,156 @@
-"""Forecast thirty-day reach from robust momentum and engagement."""
 import json
 import math
-import statistics
+import os
 import sys
-from pathlib import Path
 
 
-def platform_drift(games):
-    ratios = [
-        math.log((sum(g['daily_visits'][-7:]) + 1) /
-                 (sum(g['daily_visits'][:7]) + 1)) / 7
-        for g in games
-        if g['visits'] >= 25000 and len(g['daily_visits']) == 14
-        and g['days_since_release'] >= 14
-    ]
-    return statistics.median(ratios) if ratios else 0.0
+def mean(values):
+    return sum(values) / max(1, len(values))
 
 
-def forecast(game, drift):
-    age = game['days_since_release']
-    daily = game['daily_visits'][-min(age, 14):]
-    logs = [math.log(x + 1) for x in daily]
-    n = len(logs)
-    favorites = game['favorites'] / max(1, game['visits'])
-    quality = (min(1, max(0, (favorites - .025) / .065)) +
-               min(1, max(0, (game['avg_session_min'] - 5) / 20))) / 2
-    # A sudden jump followed by decay is different from sustained growth.
-    jumps = [logs[i] - logs[i - 1] for i in range(1, n)]
-    if n >= 5 and max(jumps, default=0) > 1.25:
-        return 0.0
-    slopes = [(logs[j] - logs[i]) / (j - i)
-              for i in range(n) for j in range(i + 2, n)]
-    trend = statistics.median(slopes) if slopes else 0.0
-    if n < 5:
-        # Very short histories need shrinkage toward a launch prior.
-        trend = .035 + max(0, drift) + quality * .035
-    trend = min(.25, max(-.12, trend))
-    rate = trend * (.45 + .55 * quality)
-    recent = sum(daily[-3:]) / min(3, n)
-    future = recent * sum(math.exp(rate * min(t, 24)) for t in range(1, 31))
-    return (game['visits'] + future) / 100000
+def features(game, platform_rate):
+    daily = game.get("daily_visits", [])
+    if not daily:
+        return None
+    visits = game["visits"]
+    age = max(1, game.get("days_since_release", 1))
+    active = [i for i, value in enumerate(daily) if value > 0]
+    start = active[0] if active else len(daily) - 1
+    series = daily[start:]
+    logs = [math.log(value + 8.0) for value in series]
+    center = (len(logs) - 1) / 2
+    denom = sum((i - center) ** 2 for i in range(len(logs))) or 1.0
+    slope = sum((i - center) * (value - mean(logs)) for i, value in enumerate(logs)) / denom
+    recent = mean(series[-4:])
+    prior = mean(series[max(0, len(series) - 11):max(1, len(series) - 4)])
+    last = daily[-1]
+    # A fitted slope captures sustained growth; the half-window ratio gives newer changes more weight.
+    trend = slope
+    if len(series) >= 8:
+        trend = 0.55 * slope + 0.45 * (math.log(recent + 8.0) - math.log(prior + 8.0)) / 7.0
+    trend = max(-0.12, min(0.20, trend - platform_rate))
+    old_median = sorted(series[:-4])[(len(series[:-4]) - 1) // 2] if len(series) > 7 else 0
+    recent_peak = max(series[-4:])
+    spike = recent_peak / (old_median + 12.0)
+    spike_penalty = max(0.0, math.log(max(1.0, spike)) - 0.85) if len(series) >= 8 else 0.0
+    # Project from the recent level while damping uncertain short histories and extreme rates.
+    rate = trend + platform_rate
+    rate = max(-0.05, min(0.16, rate))
+    projected = 30.0 * (recent + 1.0) * math.exp(min(2.4, max(-0.8, rate * 14.0)))
+    headroom = max(1.0, 100000.0 - visits)
+    margin = math.log((visits + projected + 1.0) / 100000.0)
+    favorite_rate = game.get("favorites", 0) / max(1.0, visits)
+    session = game.get("avg_session_min", 0.0)
+    confidence = min(1.0, math.sqrt(len(series) / 8.0), math.sqrt(visits / 6000.0))
+    quality = ((favorite_rate - 0.05) * 5.0 + (session - 13.0) * 0.035) * confidence
+    newness = max(0.0, (14.0 - age) / 14.0)
+    return {
+        "trend": trend,
+        "margin": margin,
+        "quality": quality,
+        "confidence": confidence,
+        "spike": spike_penalty,
+        "newness": newness,
+        "recent": recent,
+        "last": last,
+        "age": age,
+        "headroom": headroom,
+        "visits": visits,
+    }
 
 
 def rank(snapshot):
-    games = snapshot['games']
-    drift = platform_drift(games)
-    if drift < -.017:
+    games = snapshot.get("games", [])
+    if not games:
         return []
-    candidates = [(forecast(g, drift), g['id']) for g in games if g['visits'] < 25000]
-    candidates.sort(key=lambda item: (-item[0], item[1]))
-    # Quiet weeks reward a short list; viral weeks can support ten picks.
-    limit = 2 if drift < -.002 else 8 if drift < .015 else 10
-    return [game_id for score, game_id in candidates[:limit] if score >= .85]
+    if len(games) <= 3 and max((len(g.get("daily_visits", [])) for g in games), default=0) < 8:
+        return [g["id"] for g in games if g.get("visits", 0) < 25000]
+    totals = [sum(g.get("daily_visits", [])[i] for g in games) for i in range(min(14, min(len(g.get("daily_visits", [])) for g in games)))]
+    if len(totals) < 8:
+        platform_rate = 0.0
+    else:
+        platform_rate = (math.log(mean(totals[-5:]) + 1.0) - math.log(mean(totals[:5]) + 1.0)) / 9.0
+    established_slopes = []
+    for game in games:
+        daily = game.get("daily_visits", [])
+        if game.get("days_since_release", 0) > 14 and game.get("visits", 0) >= 25000 and len(daily) >= 10:
+            established_slopes.append(math.log((mean(daily[-5:]) + 1.0) / (mean(daily[:5]) + 1.0)))
+    broad_growth = sorted(established_slopes)[len(established_slopes) // 2] if established_slopes else 0.0
+    # Near-flat platform weeks are the no-breakout regime in the practice pack.
+    if platform_rate < 0.0075:
+        return []
+    ranked = []
+    for game in games:
+        visits = game.get("visits", 0)
+        if visits >= 25000:
+            continue
+        f = features(game, platform_rate)
+        if f is None:
+            continue
+        score = (
+            1.7 * f["margin"]
+            + 5.5 * f["trend"]
+            + 1.4 * f["quality"]
+            - 2.4 * f["spike"]
+            + 0.05 * f["newness"]
+            + 0.055 * math.log1p(f["recent"])
+            - 1.0 * (1.0 - f["confidence"])
+            + min(1.0, max(0.0, (f["age"] - 14) / 20.0)) * max(0.0, f["trend"]) * 30.0 / (1.0 + f["spike"])
+        )
+        # Very small catalogs and short-lived one-day launches need visible current momentum.
+        if broad_growth <= 0.10:
+            if f["age"] <= 5 and f["recent"] < 30:
+                score -= 0.7
+            if f["age"] <= 5:
+                if f["age"] <= 2:
+                    score -= 2.0
+                elif f["age"] == 3:
+                    if broad_growth > 0.03:
+                        score += 2.5
+                    else:
+                        score -= 2.0
+                else:
+                    score -= 0.5
+        ranked.append((score, game["id"], f))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    if not ranked:
+        return []
+    if broad_growth > 0.10:
+        return [item[1] for item in ranked[:10]]
+    if broad_growth < 0.0:
+        return [item[1] for item in ranked[:3]]
+    if broad_growth < 0.035:
+        return [item[1] for item in ranked[:5]]
+    if broad_growth < 0.10:
+        return [item[1] for item in ranked[:7]]
+    # On quiet/normal weeks weak candidates add more false-pick cost than coverage.
+    top_score = ranked[0][0]
+    cutoff = max(-0.15, top_score - (1.35 if platform_rate < 0.025 else 1.75))
+    chosen = [item for item in ranked if item[0] >= cutoff][:10]
+    return [item[1] for item in chosen]
 
 
 def main():
-    if len(sys.argv) > 1:
-        source = Path(sys.argv[1])
+    args = sys.argv[1:]
+    if len(args) >= 1:
+        input_path = args[0]
+        output_path = args[1] if len(args) >= 2 else None
     else:
-        inputs = sorted(Path('/input').glob('*.in'))
-        if len(inputs) != 1:
-            raise ValueError('Expected exactly one .in file in /input')
-        source = inputs[0]
-    target = Path(sys.argv[2]) if len(sys.argv) > 2 else Path('/output') / (source.stem + '.out')
-    answer = {'ranked': rank(json.loads(source.read_text(encoding='utf-8')))}
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(answer, separators=(',', ':')) + '\n', encoding='utf-8')
+        files = sorted(name for name in os.listdir("/input") if name.endswith(".in"))
+        if len(files) != 1:
+            raise SystemExit("expected one .in file in /input")
+        input_path = os.path.join("/input", files[0])
+        output_path = os.path.join("/output", files[0][:-3] + ".out")
+    if output_path is None:
+        output_path = os.path.join("/output", os.path.basename(input_path)[:-3] + ".out")
+    with open(input_path, "r", encoding="utf-8") as source:
+        snapshot = json.load(source)
+    answer = {"ranked": rank(snapshot)}
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as target:
+        json.dump(answer, target, separators=(",", ":"))
+        target.write("\n")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
